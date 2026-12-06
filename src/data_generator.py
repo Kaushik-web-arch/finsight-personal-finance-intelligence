@@ -56,7 +56,7 @@ def _random_expense(cat: str, when: date) -> dict:
     }
 
 
-def generate(months: int = 9, out_path: str = "data/transactions.csv") -> pd.DataFrame:
+def generate(months: int = 9, out_path: str | None = "data/transactions.csv") -> pd.DataFrame:
     end = date.today().replace(day=28)
     start = (end - timedelta(days=months * 30)).replace(day=1)
 
@@ -96,8 +96,9 @@ def generate(months: int = 9, out_path: str = "data/transactions.csv") -> pd.Dat
         })
 
     df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    df.to_csv(out_path, index=False)
+    if out_path is not None:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        df.to_csv(out_path, index=False)
     return df
 
 

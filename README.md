@@ -10,10 +10,10 @@ FinSight turns a local transaction ledger into a monthly spending plan. Its cent
 
 | Workflow | What FinSight shows |
 |---|---|
-| **Plan the rest of the month** | A daily and monthly spending allowance, with reservations for recognized unpaid recurring bills and warnings when the savings target is infeasible. |
+| **Plan the rest of the month** | A daily and monthly spending allowance, with reservations for confirmed unpaid recurring bills and warnings when the savings target is infeasible. |
 | **Understand spending** | Monthly cash flow, category breakdowns, weekday and weekend patterns, and rule-based explanations. |
 | **Review unusual transactions** | Category-level outlier flags using Z-score and IQR, plus recurring expense candidates identified from amounts and timing. |
-| **Inspect and export the ledger** | Add a transaction, replace the ledger from a CSV, filter rows, and export a subset. |
+| **Inspect and export the ledger** | Preview CSV imports, edit or delete transactions, undo changes, and export filtered rows. |
 
 [See the spending analytics screenshot](assets/screenshots/finsight-spending-intelligence.png). The screenshots use synthetic data.
 
@@ -32,7 +32,25 @@ python -m streamlit run app.py
 
 On Windows PowerShell, activate with `& .\.venv\Scripts\Activate.ps1` instead. Open [localhost:8501](http://localhost:8501) and choose **Launch with demo data**. Then open **Smart Plan** and change the savings goal to see how it affects your remaining allowance, or open **Detection** to inspect recurring charges and outliers.
 
-For CSV import, use the in-app template with these columns: `date,amount,category,description,type`. **Import and replace** and the demo generator both replace the current local transaction ledger. Use a fresh checkout or a separate SQLite file through the `FINANCE_DB` environment variable if you want to preserve existing transactions. The default is `data/finance.db`.
+## Ledger, backups and recovery
+
+Import a UTF-8 CSV with the columns `date,amount,category,description,type`. The preview shows the source row and the reason for every rejected or duplicate entry. Use ISO dates such as `2026-07-14`, a positive amount, and `income` or `expense`. A blank category becomes Other. FinSight identifies repeated transactions by date, amount to two decimals, and trimmed, lowercased description and type. A different category alone does not distinguish two charges.
+
+**Append New Only** adds unseen fingerprints. **Replace Ledger** keeps the first valid occurrence of each fingerprint in the file, including transactions already in the ledger. A file with no valid rows cannot replace anything. Individually entered transactions can share a fingerprint, so you can record two genuine identical purchases.
+
+Open **Transactions → Backup & Restore** to create, download or restore a snapshot. Replacement, demo generation and restore automatically take a snapshot first. The default database is `data/finance.db` and its snapshots live in `data/backups/`. Set `FINANCE_DB` to use a separate ledger with its own backup directory. Existing files migrate on startup and retain their transaction IDs, budgets and settings.
+
+A restore brings back transactions, budgets, saved plan settings and bill rules. The current audit history retains intervening changes and records the restored differences. **Recent Changes** shows before and after values. Undo is available for the latest eligible update or deletion for each transaction in the 50 most recent changes.
+
+## Build a monthly plan
+
+In **Detection**, confirm a recurring suggestion or add a bill with its usual transaction description. You can edit its amount, category, display name and due day, dismiss it or reopen it. A weekly bill uses a weekday. Monthly due dates beyond the last day of a month fall on its last day.
+
+Smart Plan reserves each confirmed occurrence until it finds an expense from the same normalized merchant within 10% of the expected amount. Each payment matches one occurrence in the current month. For a weekly bill, the nearest due date wins. Review the schedule when the same merchant also handles unrelated charges.
+
+The allocation separates paid bills, variable spending, unpaid bills, the savings goal and the remaining allowance. A shortfall appears when those allocations exceed income. Baseline income defaults to receipts so far, with an optional saved expected total for this month. The daily allowance divides available funds by the remaining days, including today. Projected savings uses the pace of variable spending plus paid bills and outstanding reservations.
+
+Use **What-if scenario** to change income, adjust the savings goal or exclude individual bill reservations for the session. Recorded payments still count toward spending.
 
 ## How it works
 
@@ -57,11 +75,13 @@ python -m compileall -q app.py src tests
 python -m unittest discover -s tests -v
 ```
 
-[Planner tests](tests/test_planner.py) check unpaid and paid recurring bills, an infeasible savings goal, and category budget guardrails. The [analysis notebook](notebooks/analysis.ipynb) documents the educational EDA and modeling work.
+Tests use temporary SQLite files and cover migration, CSV previews, concurrency, snapshots, audit history, undo, payment matching, planning scenarios, forecasting and Streamlit rendering.
 
-- The forecast compares linear regression and a three-month moving average using one held-out final observation. That is not a rolling backtest.
-- The classifier targets expense exceeding income, not a category-budget breach. Its reported accuracy is training-set accuracy, not evidence of predictive performance on unseen data. Its output is exploratory.
-- The insights are rules, not an LLM. This is a local single-user portfolio app, not a multi-user financial service or financial advice.
+Forecasting uses the most recent consecutive run of closed calendar months with entries. An income-only month has zero recorded expense. A month with no transactions breaks the history. The ledger cannot establish whether every transaction in an observed month was entered.
+
+With at least four such months, FinSight compares linear regression on month index with a trailing three-month average. Each of up to six held-out months uses only earlier data, beginning with at least three training months. The dashboard reports MAE in rupees and MAPE across months with positive actual expenses. All evaluated months contribute to MAE. The lowest unrounded MAE wins, with ties going to the moving average. The selected model is refit before predicting the month immediately after the observed history.
+
+The exploratory classifier estimates whether monthly expenses will exceed income. It needs six closed months, two usable observations per class and a later month that can be evaluated after fitting on both classes with at least two examples each. The dashboard labels chronological validation accuracy separately from training accuracy. Insufficient data produces a diagnostic. The [analysis notebook](notebooks/analysis.ipynb) runs the same models against in-memory synthetic data.
 
 ## License
 

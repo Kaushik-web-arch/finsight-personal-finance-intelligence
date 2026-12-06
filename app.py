@@ -5,6 +5,11 @@ Run with:
 """
 from __future__ import annotations
 
+import csv
+import hashlib
+import json
+import sqlite3
+from contextlib import contextmanager
 from datetime import date
 
 import pandas as pd
@@ -12,13 +17,15 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from src import database as db
+from src.transactions import FIELDS, parse_csv
 from src import anomaly, classifier, eda, insights, planner, prediction, recurring, ui
 from src.database import (
-    get_budgets, get_setting, init_db, insert_transaction, load_transactions,
-    set_budget, set_setting,
+    get_budgets, get_setting, init_db, insert_transaction,
+    set_budget,
 )
 from src.data_generator import generate
-from src.preprocessing import add_features, clean, monthly_income_expense
+from src.preprocessing import add_features, monthly_income_expense
 
 
 st.set_page_config(
@@ -34,9 +41,8 @@ init_db()
 def load_demo_data() -> int:
     from src.database import replace_transactions
 
-    demo = generate()
-    replace_transactions(demo)
-    return len(demo)
+    demo = generate(out_path=None)
+    return replace_transactions(demo)
 
 
 def money_delta(current: float, previous: float) -> str | None:
@@ -47,7 +53,182 @@ def money_delta(current: float, previous: float) -> str | None:
     return f"{sign}₹{abs(difference):,.0f} vs prior month"
 
 
-raw = load_transactions()
+def backup_controls():
+    with st.expander("Backup & Restore"):
+        if st.button("Create snapshot"):
+            with report_errors():
+                db.create_snapshot()
+                st.rerun()
+        snapshots = db.list_snapshots()
+        if snapshots:
+            selected = st.selectbox("Saved snapshot", snapshots, format_func=lambda p: p.name)
+            st.download_button("Download backup", selected.read_bytes(), file_name=selected.name)
+            confirm = st.checkbox(
+                "Restore ledger, bills, budgets and settings from this snapshot",
+                key=f"restore_{selected.name}",
+            )
+            if st.button("Restore snapshot", disabled=not confirm):
+                with report_errors():
+                    db.restore_snapshot(selected)
+                    st.rerun()
+
+
+@contextmanager
+def report_errors():
+    try:
+        yield
+    except (ValueError, OverflowError, OSError, sqlite3.Error, csv.Error) as exc:
+        st.error(str(exc))
+
+
+def bill_controls(bills):
+    with st.expander("Add recurring bill"):
+        with st.form("manual_bill"):
+            name = st.text_input("Bill name")
+            merchant = st.text_input(
+                "Transaction description to match", help="Defaults to the bill name."
+            )
+            amount = st.number_input("Expected charge (₹)", min_value=0.01, value=1.0)
+            category = st.text_input("Bill category", value="Other")
+            cadence = st.selectbox("Cadence", ["monthly", "weekly"])
+            day = st.number_input("Due day (weekly: Monday = 1, Sunday = 7)", 1, 31)
+            if st.form_submit_button("Add confirmed bill"):
+                with report_errors():
+                    recurring.save_bill(name, amount, category, cadence, day, key=merchant)
+                    st.rerun()
+    dismissed = st.checkbox("Show dismissed rules")
+    visible = bills if dismissed else bills[bills.status != "dismissed"]
+    if visible.empty:
+        st.caption("No bills to review.")
+        return
+    st.dataframe(
+        visible[["name", "expected_amount", "cadence", "due_day", "category", "status"]], hide_index=True
+    )
+    rules = visible.set_index("id")
+    selected = st.selectbox("Choose a bill", rules.index, format_func=lambda i: rules.loc[i, "name"])
+    rule = rules.loc[selected]
+    with st.form(f"bill_{selected}_{rule.updated_at}"):
+        st.caption(f"Matches transactions described as {rule.merchant_key}")
+        name = st.text_input("Display name", rule["name"])
+        amount = st.number_input(
+            "Expected amount (₹)", min_value=0.01, value=float(rule.expected_amount)
+        )
+        category = st.text_input("Category", rule.category)
+        cadence = st.selectbox(
+            "Bill cadence", ["monthly", "weekly"], index=int(rule.cadence == "weekly")
+        )
+        day = st.number_input("Due day (weekly uses 1–7)", 1, 31, int(rule.due_day))
+        save = st.form_submit_button("Save edits")
+        confirm = st.form_submit_button("Confirm")
+        dismiss = st.form_submit_button("Dismiss")
+        reopen = rule.status == "dismissed" and st.form_submit_button("Reopen suggestion")
+        if save or confirm or dismiss or reopen:
+            status = (
+                "confirmed"
+                if confirm
+                else "dismissed"
+                if dismiss
+                else "pending"
+                if reopen
+                else rule.status
+            )
+            with report_errors():
+                recurring.save_bill(name, amount, category, cadence, day, status, selected)
+                st.rerun()
+
+
+def ledger_controls(raw):
+    backup_controls()
+    if not raw.empty:
+        with st.expander("Edit or delete a transaction"):
+            by_id = raw.set_index("id")
+            selected = st.selectbox(
+                "Transaction",
+                by_id.index[::-1],
+                format_func=lambda i: (
+                    f"{i} · {by_id.loc[i, 'date']} · {by_id.loc[i, 'description']} · ₹{by_id.loc[i, 'amount']}"
+                ),
+            )
+            before = by_id.loc[selected].to_dict()
+            version = hashlib.sha256(
+                json.dumps(before, default=str, sort_keys=True).encode()
+            ).hexdigest()
+            with st.form(f"edit_{selected}_{version}"):
+                day = st.text_input("Transaction date", str(before["date"]))
+                amount = st.text_input("Transaction amount (₹)", str(before["amount"]))
+                category = st.text_input("Transaction category", before["category"])
+                description = st.text_input("Transaction description", before["description"] or "")
+                kind = st.selectbox(
+                    "Transaction type", ["Expense", "Income"], index=int(before["type"] == "Income")
+                )
+                save = st.form_submit_button("Save transaction edits")
+                delete = st.form_submit_button("Delete transaction")
+                if save or delete:
+                    updated = dict(
+                        date=day, amount=amount, category=category, description=description, type=kind
+                    )
+                    with report_errors():
+                        db.change_transaction(selected, before, None if delete else updated)
+                        st.rerun()
+    with st.expander("Recent Changes"):
+        changes = db.recent_changes()
+        if not changes:
+            st.caption("Changes will appear here when you edit the ledger.")
+        for entry in changes:
+            before = json.loads(entry["before_json"] or "{}")
+            after = json.loads(entry["after_json"] or "{}")
+            diffs = [
+                f"{k.title()}: {before.get(k, '—')} → {after.get(k, '—')}"
+                for k in FIELDS
+                if before.get(k) != after.get(k)
+            ]
+            st.text(f"#{entry['transaction_id']} · {entry['action']} · {entry['changed_at']} UTC")
+            st.caption(" · ".join(diffs))
+            if entry["can_undo"] and st.button("Undo", key=f"undo_{entry['id']}"):
+                with report_errors():
+                    db.undo_change(entry["id"])
+                    st.rerun()
+
+
+def import_controls():
+    upload = st.file_uploader("Choose a transaction file", type=["csv"])
+    if upload is not None:
+        with report_errors():
+            data = upload.getvalue()
+            frame = parse_csv(data)
+            if frame.empty:
+                missing = sorted(set(FIELDS) - set(frame.columns))
+                raise ValueError(
+                    "Missing columns: " + ", ".join(missing) if missing else "CSV contains no data rows"
+                )
+            preview = db.preview_import(frame)
+            st.dataframe(preview.drop(columns="fingerprint"), hide_index=True)
+            mode = st.radio("Import action", ["Append New Only", "Replace Ledger"])
+            replace = mode == "Replace Ledger"
+            allowed = (
+                (preview.status != "Invalid").any()
+                if replace
+                else (preview.status == "Valid & New").any()
+            )
+            if replace:
+                confirm = st.checkbox(
+                    "Replace existing transactions with valid rows from this file",
+                    key="replace_" + hashlib.sha256(data).hexdigest(),
+                )
+                allowed = allowed and confirm
+            if st.button("Apply import", disabled=not allowed):
+                count = db.import_transactions(frame, "replace" if replace else "append")
+                st.session_state["ledger_notice"] = f"Imported {count} transactions."
+                st.rerun()
+    template = pd.DataFrame(columns=FIELDS)
+    st.download_button(
+        "Download CSV template", template.to_csv(index=False), "finsight_import_template.csv"
+    )
+
+
+raw = db.ledger_records()
+if notice := st.session_state.pop("ledger_notice", None):
+    st.success(notice)
 
 # --------------------------------------------------------------------------
 # Sidebar — focused data controls
@@ -65,11 +246,7 @@ with st.sidebar:
             tx_description = st.text_input("Description", placeholder="e.g. Team lunch")
             save_tx = st.form_submit_button("Save transaction", width="stretch")
             if save_tx:
-                if tx_amount <= 0:
-                    st.error("Enter an amount greater than zero.")
-                elif not tx_category.strip():
-                    st.error("Category cannot be empty.")
-                else:
+                with report_errors():
                     insert_transaction(
                         tx_date.isoformat(), float(tx_amount), tx_category.strip(),
                         tx_description.strip(), tx_type,
@@ -78,40 +255,16 @@ with st.sidebar:
                     st.rerun()
 
     with st.expander("⇧ Import CSV"):
-        st.caption("Required columns: date, amount, category, description, type")
-        upload = st.file_uploader("Choose a transaction file", type=["csv"], label_visibility="collapsed")
-        import_csv = st.button("Import and replace", disabled=upload is None, width="stretch")
-        if import_csv and upload is not None:
-            try:
-                imported = pd.read_csv(upload)
-                required = {"date", "amount", "category", "description", "type"}
-                missing = required.difference(imported.columns)
-                if missing:
-                    raise ValueError(f"Missing columns: {', '.join(sorted(missing))}")
-                imported = clean(imported)
-                if imported.empty:
-                    raise ValueError("The file contains no valid transactions.")
-                from src.database import replace_transactions
-
-                replace_transactions(imported)
-                st.success(f"Imported {len(imported):,} clean transactions.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Import failed: {exc}")
-
-        template = pd.DataFrame(columns=["date", "amount", "category", "description", "type"])
-        st.download_button(
-            "Download CSV template", template.to_csv(index=False).encode("utf-8"),
-            file_name="finsight_import_template.csv", mime="text/csv", width="stretch",
-        )
+        import_controls()
 
     st.divider()
     st.markdown("##### Portfolio demo")
-    st.caption("Generate nine months of realistic data to demonstrate every analytics module.")
+    st.caption("Load synthetic transactions. FinSight saves a backup before replacing the current ledger.")
     if st.button("Generate demo dataset", width="stretch"):
-        count = load_demo_data()
-        st.success(f"Loaded {count:,} transactions.")
-        st.rerun()
+        with report_errors():
+            count = load_demo_data()
+            st.session_state["ledger_notice"] = f"Loaded {count:,} demo transactions."
+            st.rerun()
 
     if not raw.empty:
         st.divider()
@@ -133,50 +286,54 @@ if raw.empty:
         unsafe_allow_html=True,
     )
     if st.button("Launch with demo data", type="primary"):
-        load_demo_data()
-        st.rerun()
-    st.stop()
+        with report_errors():
+            load_demo_data()
+            st.rerun()
 
 df = add_features(raw)
 monthly_summary = monthly_income_expense(df)
-latest = monthly_summary.iloc[-1]
-previous = monthly_summary.iloc[-2] if len(monthly_summary) > 1 else None
+recurring.sync(df[df.date <= pd.Timestamp(date.today())])
+bills = recurring.list_bills()
 
-# --------------------------------------------------------------------------
-# Product hero and current-month executive snapshot
-# --------------------------------------------------------------------------
-ui.hero(
-    df["date"].min().strftime("%b %Y"),
-    df["date"].max().strftime("%b %Y"),
-    len(df),
-)
+if not monthly_summary.empty:
+    latest = monthly_summary.iloc[-1]
+    previous = monthly_summary.iloc[-2] if len(monthly_summary) > 1 else None
 
-ui.section(
-    "Executive snapshot",
-    f"{pd.Period(latest['month_str'], freq='M').strftime('%B %Y')} performance",
-    "Current-month results with comparison against the prior month.",
-)
+    # --------------------------------------------------------------------------
+    # Product hero and current-month executive snapshot
+    # --------------------------------------------------------------------------
+    ui.hero(
+        df["date"].min().strftime("%b %Y"),
+        df["date"].max().strftime("%b %Y"),
+        len(df),
+    )
 
-income = float(latest["income"])
-expense = float(latest["expense"])
-savings = float(latest["savings"])
-savings_rate = (savings / income * 100) if income > 0 else 0.0
-prior_income = float(previous["income"]) if previous is not None else 0.0
-prior_expense = float(previous["expense"]) if previous is not None else 0.0
-prior_savings = float(previous["savings"]) if previous is not None else 0.0
-prior_rate = (prior_savings / prior_income * 100) if prior_income > 0 else 0.0
+    ui.section(
+        "Executive snapshot",
+        f"{pd.Period(latest['month_str'], freq='M').strftime('%B %Y')} performance",
+        "Current-month results with comparison against the prior month.",
+    )
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Income", f"₹{income:,.0f}", money_delta(income, prior_income))
-k2.metric(
-    "Expenses", f"₹{expense:,.0f}", money_delta(expense, prior_expense),
-    delta_color="inverse",
-)
-k3.metric("Net savings", f"₹{savings:,.0f}", money_delta(savings, prior_savings))
-k4.metric(
-    "Savings rate", f"{savings_rate:.1f}%",
-    f"{savings_rate - prior_rate:+.1f} pts vs prior month" if previous is not None else None,
-)
+    income = float(latest["income"])
+    expense = float(latest["expense"])
+    savings = float(latest["savings"])
+    savings_rate = (savings / income * 100) if income > 0 else 0.0
+    prior_income = float(previous["income"]) if previous is not None else 0.0
+    prior_expense = float(previous["expense"]) if previous is not None else 0.0
+    prior_savings = float(previous["savings"]) if previous is not None else 0.0
+    prior_rate = (prior_savings / prior_income * 100) if prior_income > 0 else 0.0
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Income", f"₹{income:,.0f}", money_delta(income, prior_income))
+    k2.metric(
+        "Expenses", f"₹{expense:,.0f}", money_delta(expense, prior_expense),
+        delta_color="inverse",
+    )
+    k3.metric("Net savings", f"₹{savings:,.0f}", money_delta(savings, prior_savings))
+    k4.metric(
+        "Savings rate", f"{savings_rate:.1f}%",
+        f"{savings_rate - prior_rate:+.1f} pts vs prior month" if previous is not None else None,
+    )
 
 (
     overview_tab, planner_tab, insights_tab, forecast_tab,
@@ -269,47 +426,102 @@ with planner_tab:
         "Decision support", "Your safe-to-spend plan",
         "Savings are protected first, unpaid recurring bills are reserved next, and the remainder becomes your allowance.",
     )
-    saved_goal = float(get_setting("monthly_savings_goal", "10000") or 0)
-    plan = planner.build_monthly_plan(df, saved_goal)
-
-    plan_left, plan_right = st.columns([1.55, 1], gap="large")
-    with plan_left:
-        ui.safe_spend_card(
-            plan.safe_to_spend, plan.daily_allowance, plan.days_remaining,
-            plan.status, plan.message,
+    month = date.today().strftime("%Y-%m")
+    saved_goal = float(get_setting("monthly_savings_goal", "0") or 0)
+    income_key = f"expected_income_{month}"
+    saved_income = get_setting(income_key)
+    plan = planner.build_monthly_plan(
+        df,
+        saved_goal,
+        confirmed_bills=bills,
+        expected_income=float(saved_income) if saved_income else None,
+    )
+    with st.expander("Saved baseline"):
+        with st.form("baseline"):
+            goal = st.number_input("Monthly savings goal (₹)", min_value=0.0, value=saved_goal)
+            override = st.checkbox(
+                "Use an expected income total for this month", value=bool(saved_income)
+            )
+            income = st.number_input("Expected monthly income (₹)", min_value=0.0, value=plan.income)
+            if st.form_submit_button("Save baseline"):
+                db.save_baseline(income_key, income if override else "", goal)
+                st.rerun()
+    ui.safe_spend_card(
+        plan.safe_to_spend, plan.daily_allowance, plan.days_remaining, plan.status, plan.message
+    )
+    st.metric("Expected income", f"₹{plan.income:,.2f}")
+    segments = {
+        "Savings goal": plan.savings_goal,
+        "Paid bills": plan.paid_bills,
+        "Unpaid bills": plan.committed_remaining,
+        "Variable spending": plan.variable_spend,
+        "Safe allowance": plan.safe_to_spend,
+    }
+    allocation = go.Figure()
+    for label, value in segments.items():
+        allocation.add_bar(
+            name=label,
+            x=[value],
+            y=["Monthly allocation"],
+            orientation="h",
+            hovertemplate=label + " · ₹%{x:,.2f}<extra></extra>",
         )
-    with plan_right:
-        with st.container(border=True):
-            st.markdown("##### Savings target")
-            st.caption("Set the amount you want the plan to protect every month.")
-            with st.form("savings_goal_form"):
-                goal = st.number_input(
-                    "Monthly goal (₹)", min_value=0.0, step=500.0,
-                    value=saved_goal,
-                )
-                if st.form_submit_button("Update plan", width="stretch"):
-                    set_setting("monthly_savings_goal", goal)
-                    st.success("Plan updated.")
-                    st.rerun()
-            st.metric("Goal protected", f"₹{plan.savings_goal:,.0f}")
-            st.caption(f"Plan period · {plan.month}")
+    allocation.update_layout(barmode="stack")
+    st.plotly_chart(ui.style_figure(allocation, 220), width="stretch")
+    st.caption(" · ".join(f"{label} ₹{value:,.2f}" for label, value in segments.items()))
+    if plan.shortfall:
+        st.warning(f"Allocations exceed expected income by ₹{plan.shortfall:,.2f}.")
+    with st.expander("What-if scenario"):
+        scenario_income = st.number_input("Scenario income (₹)", min_value=0.0, value=plan.income)
+        scenario_goal = st.number_input("Scenario savings goal (₹)", min_value=0.0, value=saved_goal)
+        confirmed = bills[bills.status == "confirmed"].set_index("id")
+        included = st.multiselect(
+            "Include confirmed bills",
+            confirmed.index,
+            default=confirmed.index.tolist(),
+            format_func=lambda i: confirmed.loc[i, "name"],
+        )
+        scenario = planner.build_monthly_plan(
+            df,
+            scenario_goal,
+            confirmed_bills=bills,
+            expected_income=scenario_income,
+            excluded_bills=confirmed.index.difference(included),
+        )
 
-    plan_metrics = st.columns(4)
-    plan_metrics[0].metric("Income this month", f"₹{plan.income:,.0f}")
-    plan_metrics[1].metric("Spent so far", f"₹{plan.spent:,.0f}")
-    plan_metrics[2].metric("Bills reserved", f"₹{plan.committed_remaining:,.0f}")
-    plan_metrics[3].metric("Projected savings", f"₹{plan.projected_savings:,.0f}")
+        def comparison(p):
+            rate = (
+                "Unavailable" if p.projected_savings_rate is None else f"{p.projected_savings_rate:.2f}%"
+            )
+            return [
+                f"₹{p.safe_to_spend:,.2f}",
+                f"₹{p.daily_allowance:,.2f}",
+                rate,
+                f"₹{p.shortfall:,.2f}",
+            ]
+
+        st.table(
+            pd.DataFrame(
+                {"Saved Baseline": comparison(plan), "What-If Scenario": comparison(scenario)},
+                index=[
+                    "Monthly allowance",
+                    "Daily safe-to-spend",
+                    "Projected savings rate",
+                    "Shortfall",
+                ],
+            )
+        )
 
     if plan.savings_goal > 0 and plan.income > 0:
         protected = max(0.0, min(plan.savings_goal, plan.saved_so_far - plan.committed_remaining))
-        st.caption(f"Goal coverage  ·  ₹{protected:,.0f} protected of ₹{plan.savings_goal:,.0f}")
+        st.caption(f"Goal coverage  ·  ₹{protected:,.2f} protected of ₹{plan.savings_goal:,.2f}")
         st.progress(min(1.0, protected / plan.savings_goal))
 
     pending_col, guardrail_col = st.columns([1, 1.35], gap="large")
     with pending_col:
         st.markdown("##### Commitments still reserved")
         if plan.pending_recurring.empty:
-            st.success("All detected recurring commitments are covered.")
+            st.success("No confirmed bills are awaiting payment.")
         else:
             pending_view = plan.pending_recurring.rename(columns={
                 "description": "Bill", "category": "Category",
@@ -319,7 +531,7 @@ with planner_tab:
             st.dataframe(
                 pending_view, width="stretch", hide_index=True,
                 column_config={
-                    "Expected amount": st.column_config.NumberColumn(format="₹ %.0f"),
+                    "Expected amount": st.column_config.NumberColumn(format="₹ %.2f"),
                 },
             )
 
@@ -370,71 +582,60 @@ with insights_tab:
 # --------------------------------------------------------------------------
 with forecast_tab:
     ui.section(
-        "Predictive layer", "Forward-looking expense intelligence",
+        "Predictive layer",
+        "Forward-looking expense intelligence",
         "A model forecast and overspending probability shown together for a complete risk view.",
     )
     forecast_result = prediction.forecast(df)
     risk_result = classifier.predict_overspend(df)
-    forecast_col, risk_col = st.columns([1.5, 1], gap="large")
-
-    with forecast_col:
-        st.markdown("##### Next-month expense forecast")
-        if forecast_result is None:
-            st.info("At least four months of data are required for forecasting.")
-        else:
-            f1, f2, f3 = st.columns(3)
-            f1.metric(f"Forecast · {forecast_result.next_month}", f"₹{forecast_result.predicted_expense:,.0f}")
-            f2.metric("Selected model", forecast_result.model_used)
-            f3.metric("Validation MAE", f"₹{forecast_result.mae:,.0f}")
-
-            forecast_data = forecast_result.history.melt(
-                id_vars="month_str", value_vars=["expense", "predicted"],
-                var_name="series", value_name="amount",
-            )
-            forecast_fig = px.line(
-                forecast_data, x="month_str", y="amount", color="series", markers=True,
-                color_discrete_map={"expense": ui.GREEN, "predicted": ui.CYAN},
-                labels={"month_str": "", "amount": "Amount (₹)", "series": ""},
-            )
-            forecast_fig.update_traces(line_width=2.5, marker_size=7, hovertemplate="%{x}<br>₹%{y:,.0f}<extra></extra>")
-            st.plotly_chart(ui.style_figure(forecast_fig, 330), width="stretch", config={"displayModeBar": False})
-
-    with risk_col:
-        st.markdown("##### Overspend probability")
-        if risk_result is None:
-            st.info("At least four months of data are required for risk classification.")
-        else:
-            risk_pct = risk_result.probability * 100
-            gauge_color = ui.RED if risk_pct >= 60 else ui.AMBER if risk_pct >= 35 else ui.GREEN
-            gauge = go.Figure(go.Indicator(
-                mode="gauge+number",
-                value=risk_pct,
-                number={"suffix": "%", "font": {"color": ui.INK, "size": 42}},
-                gauge={
-                    "axis": {"range": [0, 100], "tickcolor": ui.MUTED, "tickfont": {"color": ui.MUTED}},
-                    "bar": {"color": gauge_color, "thickness": .28},
-                    "bgcolor": "rgba(148,163,184,.08)",
-                    "borderwidth": 0,
-                    "steps": [
-                        {"range": [0, 35], "color": "rgba(52,211,153,.08)"},
-                        {"range": [35, 60], "color": "rgba(251,191,36,.08)"},
-                        {"range": [60, 100], "color": "rgba(251,113,133,.08)"},
-                    ],
-                },
-            ))
-            st.plotly_chart(ui.style_figure(gauge, 280, legend=False), width="stretch", config={"displayModeBar": False})
-            st.markdown(f"**{risk_result.label}**")
-            st.caption(risk_result.note)
-
-    with st.expander("Model transparency"):
-        st.markdown(
-            "The expense forecast compares Linear Regression with a three-month Moving Average and selects the lower-error model. "
-            "Overspend risk uses Logistic Regression when the historical labels contain enough variation; otherwise it reports a transparent rule-based fallback."
+    if forecast_result.n_months:
+        st.caption(
+            f"Consecutive closed months with entries: {forecast_result.start_month} through "
+            f"{forecast_result.end_month}. Months without entries break the history."
         )
-        if forecast_result is not None:
-            model_cols = st.columns(2)
-            model_cols[0].metric("Forecast R²", f"{forecast_result.r2:.3f}" if forecast_result.r2 == forecast_result.r2 else "Not applicable")
-            model_cols[1].metric("Forecast MAE", f"₹{forecast_result.mae:,.0f}")
+        if pd.Period(forecast_result.end_month, freq="M") < pd.Period(date.today(), freq="M") - 1:
+            st.warning("Recent closed months are missing. The target follows the last observed month.")
+    if not forecast_result.n_folds:
+        st.info(
+            f"{forecast_result.n_months} of 4 required consecutive closed months available for forecasting."
+        )
+    else:
+        st.metric(
+            f"Expense forecast · {forecast_result.next_month}",
+            f"₹{forecast_result.predicted_expense:,.2f}",
+        )
+        st.caption(
+            f"{forecast_result.model_used} selected by lowest held-out MAE. "
+            "MAPE excludes zero-expense months."
+        )
+        if forecast_result.scores.mape.isna().any():
+            st.caption("MAPE is unavailable because all held-out months had zero expense.")
+        st.dataframe(
+            forecast_result.scores.rename(columns={"mae": "MAE (₹)", "mape": "MAPE (%)"}),
+            hide_index=True,
+        )
+        chart = forecast_result.history.melt(
+            id_vars="month_str", var_name="series", value_name="expense_amount"
+        )
+        st.plotly_chart(
+            px.line(
+                chart,
+                x="month_str",
+                y="expense_amount",
+                color="series",
+                markers=True,
+                title="Actual expenses and held-out forecasts",
+            ),
+            width="stretch",
+        )
+    st.markdown("##### Exploratory overspend risk")
+    st.caption(risk_result.note)
+    if risk_result.status == "fitted":
+        st.metric(f"Estimated risk · {risk_result.target_month}", f"{risk_result.probability:.1%}")
+        st.caption(
+            f"Chronological validation accuracy {risk_result.cv_accuracy:.1%} across "
+            f"{risk_result.n_folds} months · Training accuracy {risk_result.training_accuracy:.1%}"
+        )
 
 # --------------------------------------------------------------------------
 # Detection
@@ -447,15 +648,12 @@ with detection_tab:
     threshold = st.slider("Anomaly sensitivity · Z-score threshold", 1.5, 4.0, 2.5, 0.1)
     zscore_rows = anomaly.zscore_anomalies(df, threshold)
     iqr_rows = anomaly.iqr_anomalies_per_category(df)
-    recurring_rows = recurring.detect(df)
+    confirmed_rules = bills[bills.status == "confirmed"]
 
     detect_metrics = st.columns(3)
     detect_metrics[0].metric("Global outliers", f"{len(zscore_rows)}")
     detect_metrics[1].metric("Category outliers", f"{len(iqr_rows)}")
-    detect_metrics[2].metric(
-        "Recurring monthly outflow",
-        f"₹{recurring_rows['avg_amount'].sum():,.0f}" if not recurring_rows.empty else "₹0",
-    )
+    detect_metrics[2].metric("Confirmed bill rules", len(confirmed_rules))
 
     anomaly_col, recurring_col = st.columns([1.35, 1], gap="large")
     with anomaly_col:
@@ -479,21 +677,7 @@ with detection_tab:
 
     with recurring_col:
         st.markdown("##### Recurring commitments")
-        if recurring_rows.empty:
-            st.info("No stable monthly patterns have been detected yet.")
-        else:
-            recurring_view = recurring_rows.rename(columns={
-                "description": "Commitment", "category": "Category",
-                "avg_amount": "Average amount", "occurrences": "Occurrences",
-                "avg_interval_days": "Interval (days)",
-            })
-            st.dataframe(
-                recurring_view, width="stretch", hide_index=True,
-                column_config={
-                    "Average amount": st.column_config.NumberColumn(format="₹ %.0f"),
-                    "Interval (days)": st.column_config.NumberColumn(format="%.1f"),
-                },
-            )
+        bill_controls(bills)
 
 # --------------------------------------------------------------------------
 # Budgets
@@ -516,7 +700,7 @@ with budgets_tab:
                     "Limit (₹)", min_value=0.0, step=500.0,
                     value=float(budgets.get(selected_category, 0.0)),
                 )
-                if st.form_submit_button("Save budget", width="stretch"):
+                if st.form_submit_button("Save budget", width="stretch", disabled=not category_list):
                     set_budget(selected_category, monthly_limit)
                     st.success("Budget saved.")
                     st.rerun()
@@ -563,6 +747,7 @@ with transactions_tab:
         "Data workspace", "Explore the transaction ledger",
         "Search, filter, inspect, and export the exact records powering every insight and model.",
     )
+    ledger_controls(raw)
     with st.container(border=True):
         filter_cols = st.columns([1, 1.5, 1, 1])
         with filter_cols[0]:
@@ -572,9 +757,9 @@ with transactions_tab:
                 "Categories", sorted(df["category"].unique()), placeholder="All categories",
             )
         with filter_cols[2]:
-            start_date = st.date_input("From", value=df["date"].min().date(), key="ledger_start")
+            start_date = st.date_input("From", value=df["date"].min().date() if not df.empty else date.today(), key="ledger_start")
         with filter_cols[3]:
-            end_date = st.date_input("To", value=df["date"].max().date(), key="ledger_end")
+            end_date = st.date_input("To", value=df["date"].max().date() if not df.empty else date.today(), key="ledger_end")
         search_term = st.text_input("Search descriptions", placeholder="Try rent, food, salary…")
 
     filtered = df[(df["date"].dt.date >= start_date) & (df["date"].dt.date <= end_date)].copy()
@@ -584,7 +769,7 @@ with transactions_tab:
         filtered = filtered[filtered["category"].isin(category_filter)]
     if search_term.strip():
         filtered = filtered[
-            filtered["description"].str.contains(search_term.strip(), case=False, na=False)
+            filtered["description"].str.contains(search_term.strip(), case=False, na=False, regex=False)
         ]
 
     ledger_metrics = st.columns(3)

@@ -354,8 +354,8 @@ def safe_spend_card(amount: float, daily: float, days: int, status: str, message
         f"""
         <div class="safe-card">
           <div class="safe-label">Available after goals &amp; commitments</div>
-          <div class="safe-value">₹{amount:,.0f}</div>
-          <div class="safe-sub">₹{daily:,.0f} per day across {days} remaining day{'s' if days != 1 else ''}</div>
+          <div class="safe-value">₹{amount:,.2f}</div>
+          <div class="safe-sub">₹{daily:,.2f} per day across {days} remaining day{'s' if days != 1 else ''}</div>
           <span class="status-chip {chip_class}">{escape(status)} · {escape(message)}</span>
         </div>
         """,
