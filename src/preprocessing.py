@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from .transactions import FIELDS, date_series
+from .transactions import FIELDS, date_series, money
 
 
 def clean(df: pd.DataFrame) -> pd.DataFrame:
@@ -14,7 +14,13 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
             df[column] = pd.Series(index=df.index, dtype="object")
 
     df["date"] = date_series(df["date"])
-    df["amount"] = pd.to_numeric(df["amount"], errors="coerce").round(2)
+    def parsed_amount(value):
+        try:
+            return money(value)
+        except ValueError:
+            return float("nan")
+
+    df["amount"] = df["amount"].map(parsed_amount).astype(float)
     df["category"] = df["category"].fillna("Other").astype(str).str.strip().replace("", "Other")
     df["description"] = df["description"].fillna("").astype(str).str.strip()
     df["type"] = df["type"].fillna("").astype(str).str.strip().str.title()
@@ -41,14 +47,11 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     df["is_weekend"]  = df["dow_num"] >= 5
 
     # rolling 7-day expense (per row)
-    expense_only = df[df["type"] == "Expense"].copy()
-    daily = expense_only.groupby("date")["amount"].sum().sort_index()
-    rolling7 = daily.rolling(7, min_periods=1).mean().round(2)
-    df = df.merge(
-        rolling7.rename("rolling_7d_expense"),
-        left_on="date", right_index=True, how="left",
-    )
-    df["rolling_7d_expense"] = df["rolling_7d_expense"].fillna(0)
+    daily = df["amount"].where(df["type"] == "Expense", 0.0).groupby(df["date"]).sum().sort_index()
+    # Include zero-spend days in the denominator, starting at the first ledger date.
+    elapsed = (daily.index.as_unit("s") - daily.index[0].as_unit("s")).days + 1
+    daily_mean = daily.rolling("7D").sum() / np.minimum(elapsed, 7)
+    df["rolling_7d_expense"] = df["date"].map(daily_mean.round(2))
 
     return df
 

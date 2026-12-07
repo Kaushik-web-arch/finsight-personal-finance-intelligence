@@ -4,10 +4,10 @@ from __future__ import annotations
 import pandas as pd
 
 from . import eda
-from .preprocessing import monthly_income_expense
+from .preprocessing import closed_months
 
 
-def generate(df: pd.DataFrame) -> list[str]:
+def generate(df: pd.DataFrame, as_of=None) -> list[str]:
     out: list[str] = []
     if df.empty:
         return ["Add some transactions to start generating insights."]
@@ -15,7 +15,7 @@ def generate(df: pd.DataFrame) -> list[str]:
     k = eda.kpis(df)
     cat = eda.category_spend(df)
     we = eda.weekend_vs_weekday(df)
-    monthly = monthly_income_expense(df)
+    monthly = closed_months(df, as_of)
 
     # 1. expense / income ratio
     if k["income"] > 0:
@@ -48,7 +48,7 @@ def generate(df: pd.DataFrame) -> list[str]:
             )
 
     # 4. weekend vs weekday
-    if we["weekday_avg"] > 0:
+    if we["uplift_pct"] is not None:
         if we["uplift_pct"] > 15:
             out.append(
                 f"📅 Weekend spending is **{we['uplift_pct']:.0f}% higher** than weekdays "
@@ -66,8 +66,8 @@ def generate(df: pd.DataFrame) -> list[str]:
             change = (last["expense"] - prev["expense"]) / prev["expense"] * 100
             arrow = "📈" if change >= 0 else "📉"
             out.append(
-                f"{arrow} Last month you spent ₹{last['expense']:,.0f}, "
-                f"a {change:+.1f}% change vs the prior month."
+                f"{arrow} In {last['month_str']} you spent ₹{last['expense']:,.2f}, "
+                f"a {change:+.1f}% change from {prev['month_str']}."
             )
 
     # 6. savings rate

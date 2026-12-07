@@ -1,6 +1,7 @@
 """Detect, manage and match recurring expenses."""
 
 from datetime import datetime, timezone
+from operator import index
 
 import pandas as pd
 
@@ -59,6 +60,7 @@ def now():
 
 
 def sync(df):
+    """Return reviewed bills and pending suggestions supported by this ledger."""
     candidates = detect(df)
     with get_conn(write=True) as c:
         known = {r[0] for r in c.execute("SELECT merchant_key FROM recurring_bills")}
@@ -72,6 +74,10 @@ def sync(df):
                 if r.merchant_key not in known
             ),
         )
+        bills = pd.read_sql("SELECT * FROM recurring_bills ORDER BY name,id", c)
+    reviewed = (bills.source != "detected") | (bills.status != "pending")
+    return bills[reviewed | bills.merchant_key.isin(candidates.merchant_key)]
+
 
 
 def list_bills():
@@ -81,12 +87,18 @@ def list_bills():
 
 def save_bill(name, amount, category, cadence, due_day, status="confirmed", bill_id=None, key=None):
     name, category = name.strip(), category.strip() or "Other"
+    if cadence not in {"weekly", "monthly"} or status not in {"pending", "confirmed", "dismissed"}:
+        raise ValueError("Invalid bill cadence or status")
+    try:
+        due_day = index(due_day)
+    except TypeError as exc:
+        raise ValueError("Due day must be a whole number") from exc
     if not name or not (1 <= due_day <= (7 if cadence == "weekly" else 31)):
         raise ValueError("Enter a name and a valid due day")
     values = (name, money(amount), category, cadence, due_day, status, now())
     with get_conn(write=True) as c:
         if bill_id is None:
-            key = merchant_key(key or name)
+            key = merchant_key(key or "") or merchant_key(name)
             if c.execute("SELECT 1 FROM recurring_bills WHERE merchant_key=?", (key,)).fetchone():
                 raise ValueError("This merchant already has a rule. Edit the existing rule.")
             return c.execute(

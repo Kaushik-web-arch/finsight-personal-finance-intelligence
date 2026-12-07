@@ -75,7 +75,7 @@ def build_monthly_plan(df: pd.DataFrame, savings_goal: float = 0.0,
     safe_to_spend = max(0.0, available)
     shortfall = max(0.0, -available)
     days_remaining = int(as_of_ts.days_in_month - as_of_ts.day + 1)
-    daily_allowance = round(safe_to_spend / days_remaining, 2) if days_remaining else 0.0
+    daily_allowance = (round(safe_to_spend * 100) // days_remaining) / 100
 
     elapsed_days = max(1, int(as_of_ts.day))
     projected_expense = round(

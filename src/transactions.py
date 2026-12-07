@@ -4,19 +4,30 @@ import csv
 import hashlib
 import io
 import math
+from datetime import datetime
 from numbers import Number
 
 import pandas as pd
+from dateutil.parser import parse
 
 FIELDS = ("date", "amount", "category", "description", "type")
 
 
 def calendar_date(value):
-    if isinstance(value, str) and value.strip().lower() in {"today", "now"}:
-        raise ValueError("Use an explicit transaction date")
     if isinstance(value, Number) or pd.isna(value):
         raise ValueError("Invalid transaction date")
     try:
+        if isinstance(value, str):
+            value = value.strip()
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                # A complete non-ISO date resolves identically with either default.
+                first = parse(value, default=datetime(2000, 1, 1))
+                second = parse(value, default=datetime(2004, 2, 2))
+                if first.date() != second.date():
+                    raise ValueError
+                value = first
         stamp = pd.Timestamp(value)
         if pd.isna(stamp):
             raise ValueError

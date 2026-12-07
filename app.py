@@ -45,12 +45,12 @@ def load_demo_data() -> int:
     return replace_transactions(demo)
 
 
-def money_delta(current: float, previous: float) -> str | None:
-    if previous == 0:
+def money_delta(current: float, previous: float | None) -> str | None:
+    if previous is None:
         return None
     difference = current - previous
     sign = "+" if difference >= 0 else "-"
-    return f"{sign}₹{abs(difference):,.0f} vs prior month"
+    return f"{sign}₹{abs(difference):,.2f} vs prior month"
 
 
 def backup_controls():
@@ -290,14 +290,21 @@ if raw.empty:
             load_demo_data()
             st.rerun()
 
-df = add_features(raw)
+ledger = add_features(raw)
+as_of = pd.Timestamp(date.today())
+df = ledger[ledger.date <= as_of]
 monthly_summary = monthly_income_expense(df)
-recurring.sync(df[df.date <= pd.Timestamp(date.today())])
-bills = recurring.list_bills()
+bills = recurring.sync(df)
+if len(ledger) > len(df):
+    st.caption("Future-dated transactions are visible in Transactions and enter analytics on their recorded date.")
 
 if not monthly_summary.empty:
     latest = monthly_summary.iloc[-1]
-    previous = monthly_summary.iloc[-2] if len(monthly_summary) > 1 else None
+    period = pd.Period(latest["month_str"], freq="M")
+    prior_rows = df[df["month_str"] == str(period - 1)]
+    if period == as_of.to_period("M"):
+        prior_rows = prior_rows[prior_rows.day <= as_of.day]
+    previous = monthly_income_expense(prior_rows).iloc[0] if not prior_rows.empty else None
 
     # --------------------------------------------------------------------------
     # Product hero and current-month executive snapshot
@@ -311,28 +318,29 @@ if not monthly_summary.empty:
     ui.section(
         "Executive snapshot",
         f"{pd.Period(latest['month_str'], freq='M').strftime('%B %Y')} performance",
-        "Current-month results with comparison against the prior month.",
+        "Month to date, compared through the same day of the prior month."
+        if period == as_of.to_period("M") else "Totals for the latest recorded month.",
     )
 
     income = float(latest["income"])
     expense = float(latest["expense"])
     savings = float(latest["savings"])
-    savings_rate = (savings / income * 100) if income > 0 else 0.0
-    prior_income = float(previous["income"]) if previous is not None else 0.0
-    prior_expense = float(previous["expense"]) if previous is not None else 0.0
-    prior_savings = float(previous["savings"]) if previous is not None else 0.0
-    prior_rate = (prior_savings / prior_income * 100) if prior_income > 0 else 0.0
+    savings_rate = (savings / income * 100) if income > 0 else None
+    prior_income = float(previous["income"]) if previous is not None else None
+    prior_expense = float(previous["expense"]) if previous is not None else None
+    prior_savings = float(previous["savings"]) if previous is not None else None
+    prior_rate = (prior_savings / prior_income * 100) if prior_income else None
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Income", f"₹{income:,.0f}", money_delta(income, prior_income))
+    k1.metric("Income", f"₹{income:,.2f}", money_delta(income, prior_income))
     k2.metric(
-        "Expenses", f"₹{expense:,.0f}", money_delta(expense, prior_expense),
+        "Expenses", f"₹{expense:,.2f}", money_delta(expense, prior_expense),
         delta_color="inverse",
     )
-    k3.metric("Net savings", f"₹{savings:,.0f}", money_delta(savings, prior_savings))
+    k3.metric("Net savings", f"₹{savings:,.2f}", money_delta(savings, prior_savings))
     k4.metric(
-        "Savings rate", f"{savings_rate:.1f}%",
-        f"{savings_rate - prior_rate:+.1f} pts vs prior month" if previous is not None else None,
+        "Savings rate", f"{savings_rate:.1f}%" if savings_rate is not None else "Unavailable",
+        f"{savings_rate - prior_rate:+.1f} pts vs prior month" if savings_rate is not None and prior_rate is not None else None,
     )
 
 (
@@ -570,11 +578,11 @@ with insights_tab:
     st.markdown("##### Behavioral split")
     weekend = eda.weekend_vs_weekday(df)
     b1, b2, b3 = st.columns(3)
-    b1.metric("Average weekday spend", f"₹{weekend['weekday_avg']:,.0f}")
-    b2.metric("Average weekend spend", f"₹{weekend['weekend_avg']:,.0f}")
+    b1.metric("Average weekday spend", f"₹{weekend['weekday_avg']:,.2f}" if weekend["weekday_avg"] is not None else "Unavailable")
+    b2.metric("Average weekend spend", f"₹{weekend['weekend_avg']:,.2f}" if weekend["weekend_avg"] is not None else "Unavailable")
     b3.metric(
-        "Weekend uplift", f"{weekend['uplift_pct']:+.1f}%",
-        delta_color="inverse" if weekend["uplift_pct"] > 0 else "normal",
+        "Weekend uplift", f"{weekend['uplift_pct']:+.1f}%" if weekend["uplift_pct"] is not None else "Unavailable",
+        delta_color="inverse" if (weekend["uplift_pct"] or 0) > 0 else "normal",
     )
 
 # --------------------------------------------------------------------------
@@ -687,15 +695,15 @@ with budgets_tab:
         "Spending controls", "Category budget guardrails",
         "Define monthly limits and monitor utilization before a category becomes a problem.",
     )
-    category_list = sorted(df.loc[df["type"] == "Expense", "category"].unique())
     budgets = get_budgets()
+    category_list = sorted(set(budgets).union(df.loc[df["type"] == "Expense", "category"]))
 
     budget_form_col, budget_view_col = st.columns([.75, 1.5], gap="large")
     with budget_form_col:
         with st.container(border=True):
             st.markdown("##### Set a monthly limit")
-            with st.form("budget_form"):
-                selected_category = st.selectbox("Category", category_list)
+            selected_category = st.selectbox("Category", category_list)
+            with st.form(f"budget_form_{selected_category}"):
                 monthly_limit = st.number_input(
                     "Limit (₹)", min_value=0.0, step=500.0,
                     value=float(budgets.get(selected_category, 0.0)),
@@ -754,15 +762,15 @@ with transactions_tab:
             type_filter = st.selectbox("Type", ["All", "Expense", "Income"], key="ledger_type")
         with filter_cols[1]:
             category_filter = st.multiselect(
-                "Categories", sorted(df["category"].unique()), placeholder="All categories",
+                "Categories", sorted(ledger["category"].unique()), placeholder="All categories",
             )
         with filter_cols[2]:
-            start_date = st.date_input("From", value=df["date"].min().date() if not df.empty else date.today(), key="ledger_start")
+            start_date = st.date_input("From", value=ledger["date"].min().date() if not ledger.empty else date.today(), key="ledger_start")
         with filter_cols[3]:
-            end_date = st.date_input("To", value=df["date"].max().date() if not df.empty else date.today(), key="ledger_end")
+            end_date = st.date_input("To", value=ledger["date"].max().date() if not ledger.empty else date.today(), key="ledger_end")
         search_term = st.text_input("Search descriptions", placeholder="Try rent, food, salary…")
 
-    filtered = df[(df["date"].dt.date >= start_date) & (df["date"].dt.date <= end_date)].copy()
+    filtered = ledger[(ledger["date"].dt.date >= start_date) & (ledger["date"].dt.date <= end_date)].copy()
     if type_filter != "All":
         filtered = filtered[filtered["type"] == type_filter]
     if category_filter:

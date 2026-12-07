@@ -32,6 +32,8 @@ python -m streamlit run app.py
 
 On Windows PowerShell, activate with `& .\.venv\Scripts\Activate.ps1` instead. Open [localhost:8501](http://localhost:8501) and choose **Launch with demo data**. Then open **Smart Plan** and change the savings goal to see how it affects your remaining allowance, or open **Detection** to inspect recurring charges and outliers.
 
+The demo covers nine calendar months through today and is repeatable for a given end date. Future-dated entries remain visible in Transactions and enter dashboard totals on their recorded date. The executive snapshot compares the open month with the same elapsed portion of the preceding calendar month when records are available. An undefined savings rate or spending comparison displays as unavailable.
+
 ## Ledger, backups and recovery
 
 Import a UTF-8 CSV with the columns `date,amount,category,description,type`. The preview shows the source row and the reason for every rejected or duplicate entry. Use ISO dates such as `2026-07-14`, a positive amount, and `income` or `expense`. A blank category becomes Other. FinSight identifies repeated transactions by date, amount to two decimals, and trimmed, lowercased description and type. A different category alone does not distinguish two charges.
@@ -48,7 +50,7 @@ In **Detection**, confirm a recurring suggestion or add a bill with its usual tr
 
 Smart Plan reserves each confirmed occurrence until it finds an expense from the same normalized merchant within 10% of the expected amount. Each payment matches one occurrence in the current month. For a weekly bill, the nearest due date wins. Review the schedule when the same merchant also handles unrelated charges.
 
-The allocation separates paid bills, variable spending, unpaid bills, the savings goal and the remaining allowance. A shortfall appears when those allocations exceed income. Baseline income defaults to receipts so far, with an optional saved expected total for this month. The daily allowance divides available funds by the remaining days, including today. Projected savings uses the pace of variable spending plus paid bills and outstanding reservations.
+The allocation separates paid bills, variable spending, unpaid bills, the savings goal and the remaining allowance. A shortfall appears when those allocations exceed income. Baseline income defaults to receipts so far, with an optional saved expected total for this month. The daily allowance divides available funds by the remaining days, including today, and rounds down to whole cents so the daily amounts fit the available balance. Projected savings uses the pace of variable spending plus paid bills and outstanding reservations.
 
 Use **What-if scenario** to change income, adjust the savings goal or exclude individual bill reservations for the session. Recorded payments still count toward spending.
 

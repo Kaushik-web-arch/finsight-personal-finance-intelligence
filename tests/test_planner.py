@@ -31,7 +31,7 @@ class PlannerTests(IsolatedTest):
 
         self.assertEqual(plan.committed_remaining, 10000)
         self.assertEqual(plan.safe_to_spend, 29500)
-        self.assertAlmostEqual(plan.daily_allowance, round(29500 / 22, 2))
+        self.assertEqual(plan.daily_allowance, 1340.90)
         self.assertEqual(plan.status, "On track")
         self.assertEqual(plan.pending_recurring.iloc[0]["description"], "Rent")
 

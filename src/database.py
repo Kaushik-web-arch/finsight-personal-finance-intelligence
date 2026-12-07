@@ -202,10 +202,14 @@ def restore_snapshot(path):
         saved.execute("PRAGMA trusted_schema=OFF")
         if saved.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("Snapshot integrity check failed")
-        if saved.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        version = saved.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1):
             raise ValueError("Unsupported snapshot version")
         tables = {r[0] for r in saved.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"transactions", "app_settings", "budgets"} <= tables:
+        required = {"transactions", "app_settings", "budgets"}
+        if version == 1:
+            required.update({"recurring_bills", "audit_log"})
+        if not required <= tables:
             raise ValueError("Snapshot is missing FinSight tables")
         snapshot_rows = list(saved.execute(f"SELECT id,{TX_COLUMNS} FROM transactions"))
         _snapshot()
