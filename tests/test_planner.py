@@ -3,6 +3,8 @@ import unittest
 
 import pandas as pd
 
+from tests.support import IsolatedTest
+
 from src.planner import build_monthly_plan, category_budget_status
 
 
@@ -18,15 +20,18 @@ def sample_transactions(include_current_rent: bool = False) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["date", "amount", "category", "description", "type"])
 
 
-class PlannerTests(unittest.TestCase):
+class PlannerTests(IsolatedTest):
+    bills = pd.DataFrame([dict(id=1, merchant_key="rent", name="Rent", expected_amount=10000,
+                               cadence="monthly", due_day=1, category="Housing", status="confirmed")])
+
     def test_plan_reserves_unpaid_recurring_bill(self):
         plan = build_monthly_plan(
-            sample_transactions(), savings_goal=20000, as_of=date(2026, 8, 10)
+            sample_transactions(), savings_goal=20000, as_of=date(2026, 8, 10), confirmed_bills=self.bills
         )
 
         self.assertEqual(plan.committed_remaining, 10000)
         self.assertEqual(plan.safe_to_spend, 29500)
-        self.assertAlmostEqual(plan.daily_allowance, 29500 / 22)
+        self.assertEqual(plan.daily_allowance, 1340.90)
         self.assertEqual(plan.status, "On track")
         self.assertEqual(plan.pending_recurring.iloc[0]["description"], "Rent")
 
@@ -34,7 +39,7 @@ class PlannerTests(unittest.TestCase):
         plan = build_monthly_plan(
             sample_transactions(include_current_rent=True),
             savings_goal=20000,
-            as_of=date(2026, 8, 10),
+            as_of=date(2026, 8, 10), confirmed_bills=self.bills,
         )
 
         self.assertEqual(plan.committed_remaining, 0)
@@ -43,7 +48,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_plan_reports_goal_that_exceeds_income(self):
         plan = build_monthly_plan(
-            sample_transactions(), savings_goal=70000, as_of=date(2026, 8, 10)
+            sample_transactions(), savings_goal=70000, as_of=date(2026, 8, 10), confirmed_bills=self.bills
         )
 
         self.assertEqual(plan.safe_to_spend, 0)

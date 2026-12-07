@@ -6,7 +6,7 @@ Creates 9 months of realistic personal-finance data with:
   - recurring bills (rent, internet, gym, streaming)
   - everyday expenses with weekend spikes
   - a small number of injected anomalies
-The output is written to data/transactions.csv and loaded into SQLite.
+The app uses in-memory rows. The command-line entry point also saves a CSV and loads SQLite.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ import numpy as np
 import pandas as pd
 
 SEED = 42
-random.seed(SEED)
-np.random.seed(SEED)
 
 CATEGORIES = {
     "Food":          {"mean": 300,  "std": 120, "freq_per_week": 5},
@@ -43,10 +41,10 @@ RECURRING = [
 SALARY = 60000
 
 
-def _random_expense(cat: str, when: date) -> dict:
+def _random_expense(cat: str, when: date, rng: np.random.Generator) -> dict:
     cfg = CATEGORIES[cat]
     weekend_boost = 1.4 if when.weekday() >= 5 else 1.0
-    amount = max(20, np.random.normal(cfg["mean"], cfg["std"])) * weekend_boost
+    amount = max(20, rng.normal(cfg["mean"], cfg["std"])) * weekend_boost
     return {
         "date": when,
         "amount": round(float(amount), 2),
@@ -56,9 +54,14 @@ def _random_expense(cat: str, when: date) -> dict:
     }
 
 
-def generate(months: int = 9, out_path: str = "data/transactions.csv") -> pd.DataFrame:
-    end = date.today().replace(day=28)
-    start = (end - timedelta(days=months * 30)).replace(day=1)
+def generate(months: int = 9, out_path: str | None = "data/transactions.csv",
+             *, as_of: date | None = None) -> pd.DataFrame:
+    if months < 1:
+        raise ValueError("At least one calendar month is required")
+    end = as_of or date.today()
+    start = (pd.Period(end, freq="M") - (months - 1)).start_time.date()
+    randomizer = random.Random(SEED)
+    rng = np.random.default_rng(SEED)
 
     rows: list[dict] = []
     cur = start
@@ -79,25 +82,26 @@ def generate(months: int = 9, out_path: str = "data/transactions.csv") -> pd.Dat
         # daily expenses
         for cat, cfg in CATEGORIES.items():
             prob = cfg["freq_per_week"] / 7.0
-            if random.random() < prob:
-                rows.append(_random_expense(cat, cur))
+            if randomizer.random() < prob:
+                rows.append(_random_expense(cat, cur, rng))
         cur += timedelta(days=1)
 
     # Inject anomalies (large outliers) — useful for the anomaly module
     for _ in range(6):
-        cat = random.choice(list(CATEGORIES.keys()))
-        rand_day = start + timedelta(days=random.randint(0, (end - start).days))
+        cat = randomizer.choice(list(CATEGORIES.keys()))
+        rand_day = start + timedelta(days=randomizer.randint(0, (end - start).days))
         rows.append({
             "date": rand_day,
-            "amount": round(CATEGORIES[cat]["mean"] * random.uniform(6, 12), 2),
+            "amount": round(CATEGORIES[cat]["mean"] * randomizer.uniform(6, 12), 2),
             "category": cat,
             "description": f"Unusual {cat.lower()} purchase",
             "type": "Expense",
         })
 
     df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    df.to_csv(out_path, index=False)
+    if out_path is not None:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        df.to_csv(out_path, index=False)
     return df
 
 

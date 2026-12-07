@@ -1,74 +1,71 @@
-"""Overspend-risk classifier.
-
-For each historical month we label `overspent = expense > income`.
-We train a LogisticRegression on a few engineered features and
-predict the probability of overspending the *current* month.
-"""
-from __future__ import annotations
+"""Chronological evaluation of exploratory next-month overspend risk."""
 
 from dataclasses import dataclass
 
-import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .preprocessing import monthly_income_expense
+from .preprocessing import closed_months
 
 
 @dataclass
 class OverspendResult:
-    probability: float
-    label: str            # "Likely to overspend" / "On track"
-    accuracy: float       # train accuracy (small data)
-    n_samples: int
+    status: str
     note: str
+    n_samples: int
+    probability: float | None = None
+    training_accuracy: float | None = None
+    cv_accuracy: float | None = None
+    n_folds: int = 0
+    target_month: str = ""
 
 
-def predict_overspend(df: pd.DataFrame) -> OverspendResult | None:
-    monthly = monthly_income_expense(df).copy()
-    if len(monthly) < 4:
-        return None
+def _enough_classes(labels):
+    counts = labels.value_counts()
+    return len(counts) == 2 and counts.min() >= 2
 
-    monthly["overspent"] = (monthly["expense"] > monthly["income"]).astype(int)
-    monthly["prev_expense"] = monthly["expense"].shift(1)
-    monthly["roll3_expense"] = monthly["expense"].shift(1).rolling(3, min_periods=1).mean()
-    monthly["prev_ratio"] = monthly["expense_ratio"].shift(1)
-    monthly = monthly.dropna()
 
-    if len(monthly) < 3 or monthly["overspent"].nunique() < 2:
-        # not enough variation to train — fall back to a rule
-        last_ratio = monthly["expense_ratio"].iloc[-1] if len(monthly) else 0
-        prob = float(min(1.0, max(0.0, last_ratio)))
-        return OverspendResult(
-            probability=prob,
-            label="Likely to overspend" if prob > 0.9 else "On track",
-            accuracy=float("nan"),
-            n_samples=int(len(monthly)),
-            note="Not enough class variation — used fallback rule on expense ratio.",
+def _model():
+    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, random_state=0))
+
+
+def predict_overspend(df, as_of=None):
+    monthly = closed_months(df, as_of)
+    expense, income = monthly.expense, monthly.income
+    features = pd.DataFrame(
+        dict(
+            previous_expense=expense,
+            previous_income=income,
+            trailing_expense=expense.rolling(3, min_periods=1).mean(),
         )
-
-    feats = ["prev_expense", "roll3_expense", "prev_ratio"]
-    X = monthly[feats].to_numpy()
-    y = monthly["overspent"].to_numpy()
-
-    scaler = StandardScaler().fit(X)
-    Xs = scaler.transform(X)
-    model = LogisticRegression(max_iter=1000).fit(Xs, y)
-    acc = float(accuracy_score(y, model.predict(Xs)))
-
-    # Predict for the *current* (latest) month using its own prior context
-    latest = monthly.iloc[-1]
-    x_next = scaler.transform([[latest["expense"], 
-                                monthly["expense"].iloc[-3:].mean(),
-                                latest["expense_ratio"]]])
-    prob = float(model.predict_proba(x_next)[0, 1])
-
+    )
+    X = features.shift().iloc[1:]
+    y = (expense > income).astype(int).iloc[1:]
+    result = OverspendResult(
+        "insufficient_data",
+        "Requires six closed months and two usable observations per class after lagging.",
+        len(y),
+    )
+    if len(monthly) < 6 or not _enough_classes(y):
+        return result
+    correct = []
+    for i in range(4, len(y)):
+        if _enough_classes(y.iloc[:i]):
+            model = _model().fit(X.iloc[:i], y.iloc[:i])
+            correct.append(int(model.predict(X.iloc[[i]])[0] == y.iloc[i]))
+    if not correct:
+        result.note = "No later month can be evaluated after observing two examples of each class."
+        return result
+    model = _model().fit(X, y)
     return OverspendResult(
-        probability=prob,
-        label="Likely to overspend" if prob >= 0.5 else "On track",
-        accuracy=acc,
-        n_samples=int(len(monthly)),
-        note=f"Logistic Regression on {len(feats)} features.",
+        "fitted",
+        "Exploratory probability of monthly expense exceeding income.",
+        len(y),
+        float(model.predict_proba(features.iloc[[-1]])[0, 1]),
+        model.score(X, y),
+        sum(correct) / len(correct),
+        len(correct),
+        str(pd.Period(monthly.month_str.iloc[-1], freq="M") + 1),
     )
